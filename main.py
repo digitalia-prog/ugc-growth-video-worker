@@ -133,6 +133,7 @@ def transcribe_uploaded_media(input_path: Path, tmpdir: str) -> str:
 
 class VideoRequest(BaseModel):
     url: str
+    includeSegments: bool = False
 
 
 class VisualAnalysisRequest(BaseModel):
@@ -1043,6 +1044,15 @@ def transcribe_video(payload: VideoRequest):
                 if not files:
                     raise HTTPException(status_code=500, detail="Audio extraction failed")
                 audio_path = str(files[0])
+
+            if payload.includeSegments:
+                timed = transcribe_uploaded_media_with_segments(
+                    Path(audio_path), tmpdir
+                )
+                return {
+                    **timed,
+                    "sourceUrl": payload.url
+                }
 
             with open(audio_path, "rb") as audio_file:
                 transcript = client.audio.transcriptions.create(
