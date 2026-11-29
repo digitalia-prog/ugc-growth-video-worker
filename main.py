@@ -438,9 +438,8 @@ def _normalize_visual_result(
         if assessment not in {"strong", "medium", "weak", "neutral", "unknown"}:
             assessment = "unknown"
 
-        risk = raw.get("attentionRisk")
-        if risk not in {"low", "medium", "high", "unknown"}:
-            risk = "unknown"
+        # No retention or attention measurement is received from the ad platform.
+        risk = "unknown"
 
         observation = str(raw.get("observation") or "").strip()
         if not observation:
@@ -597,6 +596,9 @@ def _normalize_visual_result(
             ]
         ).casefold()
 
+        if any(term.casefold() in haystack for term in cta_terms) and (cta_status == "unknown" or cta_source != "visual") and any(term in haystack for term in ("absence", "absent", "aucun", "manque", "missing", "no cta", "not visible")):
+            continue
+
         if cta_status == "unknown" and any(term.casefold() in haystack for term in cta_terms):
             continue
 
@@ -640,7 +642,7 @@ def _normalize_visual_result(
         "visualAnalysisAvailable": True,
         "visualAnalysisNote": (
             "Analyse basée sur des captures réelles horodatées et réparties sur la vidéo. "
-            "Les risques d’attention sont des estimations créatives, pas des données de rétention plateforme."
+            "Aucun risque de décrochage ni niveau d’attention n’est estimé."
         ),
         "durationSeconds": round(duration, 2),
         "frameCount": len(frames),
@@ -663,9 +665,7 @@ def _normalize_visual_result(
             "observed": [
                 "Images réelles extraites de la vidéo avec horodatages",
             ],
-            "estimated": [
-                "Risque de décrochage / attention à partir du rythme, du contenu et du montage"
-            ],
+            "estimated": [],
             "imported": [
                 "Métadonnées de contexte fournies à l’analyse, lorsqu’elles existent"
             ],
@@ -708,11 +708,11 @@ STRICT EVIDENCE POLICY:
 - Imported metadata is not visual evidence. If a CTA exists only in metadata, label evidenceSource as "imported".
 - The frames are SAMPLES, not every frame in the video. Therefore, if a CTA is not visible in the supplied frames, do NOT conclude it is absent from the entire video. Use status "unknown".
 - You do NOT have CTR, ROAS, conversion rate or a real platform retention curve. Never invent them.
-- attentionRisk is only a CREATIVE ESTIMATE based on visible pacing/information density and must never be described as measured retention.
+- attentionRisk MUST be "unknown". Do not estimate attention, retention, conversion or audience response. Describe observable composition, spoken words, readable text and supplied frames only.
 - Do not invent confidence percentages.
 - For visualTimeline, use ONLY frameIndex values listed below. Do not create timecodes yourself.
 - Do not use "medium" as a default. Use strong/medium/weak only when the visible evidence clearly supports it; otherwise use "unknown".
-- For attentionRisk, use low/medium/high only when the supplied frames support that estimate; otherwise use "unknown".
+- No hypotheses, predictions or presumed psychological reactions. A recommendation is a proposed change, never a prediction. Describe the visible hook in terms of actual text and image composition, not impact. Do not claim the whole video lacks a CTA or proof from a few frames. An imported CTA is not a visual CTA. If proposing a different CTA placement, describe it as a variant and not as a verified defect. Preserve original readable text.
 - If readable on-screen text appears in any supplied frame, copy the readable text into onScreenText. Do not mention readable on-screen text elsewhere while leaving onScreenText empty.
 - Never infer exact wording that is not legible. Preserve spelling as actually visible when readable.
 - Give at most 3 priority fixes. Every fix must cite concrete evidence from a frame, transcript, or imported metadata.
@@ -738,7 +738,7 @@ Return valid JSON only with this exact shape:
       "label": "",
       "observation": "",
       "assessment": "strong|medium|weak|neutral|unknown",
-      "attentionRisk": "low|medium|high|unknown"
+      "attentionRisk": "unknown"
     }}
   ],
   "visualHook": {{
@@ -932,7 +932,7 @@ Transcript réel :
 \"\"\"
 
 Réponds uniquement en JSON valide, sans markdown.
-N’invente aucun CTA, score, preuve, métrique ou élément visuel qui n’est pas dans le transcript ou le contexte.
+N’invente aucun CTA, score, preuve, métrique ou élément visuel qui n’est pas dans le transcript ou le contexte. Ne produis aucune hypothèse de performance ou réaction psychologique supposée. Cite les paroles et distingue les déclarations des faits vérifiés.
 Le champ viralScore doit rester vide, car aucune donnée de performance réelle n’est fournie.
 
 Format :
