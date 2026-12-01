@@ -13,6 +13,54 @@ from openai import OpenAI
 
 app = FastAPI()
 
+# UGC_WORKER_GUARD_V190: authenticate before parsing or processing request bodies.
+import asyncio
+import hashlib
+import hmac
+import urllib.request
+from fastapi import Request
+from fastapi.responses import JSONResponse
+
+_UPLOAD_TICKET_ROUTES = {"/upload-transcribe", "/visual-analyze-upload"}
+
+def _consume_upload_ticket(path: str, ticket: str) -> bool:
+    url = os.environ.get("UPSTASH_REDIS_REST_URL", "").rstrip("/")
+    token = os.environ.get("UPSTASH_REDIS_REST_TOKEN", "")
+    if not url.startswith("https://") or not token:
+        raise RuntimeError("Ticket storage unavailable")
+    digest = hashlib.sha256(ticket.encode("ascii")).hexdigest()
+    key = "ugc:worker:ticket:v190:" + path + ":" + digest
+    # DEL is atomic: exactly one request can consume an issued ticket.
+    req = urllib.request.Request(url, data=json.dumps(["DEL", key]).encode("utf-8"),
+        headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=10) as response:
+        data = json.load(response)
+    if "error" in data or "result" not in data:
+        raise RuntimeError("Ticket storage unavailable")
+    return data["result"] == 1
+
+@app.middleware("http")
+async def ugc_worker_guard(request: Request, call_next):
+    path = request.url.path
+    if request.method == "OPTIONS" or (request.method == "GET" and path == "/"):
+        return await call_next(request)
+    secret = os.environ.get("UGC_WORKER_SECRET", "")
+    if len(secret) < 64:
+        return JSONResponse({"detail": "Worker protection unavailable"}, status_code=503)
+    supplied = request.headers.get("X-UGC-Worker-Secret", "")
+    if supplied and hmac.compare_digest(supplied.encode("utf-8"), secret.encode("utf-8")):
+        return await call_next(request)
+    ticket = request.headers.get("X-UGC-Upload-Ticket", "")
+    if request.method == "POST" and path in _UPLOAD_TICKET_ROUTES and re.fullmatch(r"[0-9a-f]{64}", ticket):
+        try:
+            allowed = await asyncio.to_thread(_consume_upload_ticket, path, ticket)
+        except Exception:
+            return JSONResponse({"detail": "Upload authorization unavailable"}, status_code=503)
+        if allowed:
+            return await call_next(request)
+    return JSONResponse({"detail": "Worker authorization required"}, status_code=401)
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
