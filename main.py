@@ -5,6 +5,7 @@ import base64
 import json
 import re
 from pathlib import Path
+from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
@@ -142,11 +143,11 @@ def extract_audio_for_transcription(input_path: Path, tmpdir: str) -> Path:
     return output_path
 
 
-def transcribe_uploaded_media_with_segments(input_path: Path, tmpdir: str) -> dict:
+def transcribe_uploaded_media_with_segments(input_path: Path, tmpdir: str, api_client=None) -> dict:
     """Obtain genuinely timestamped Whisper segments; preserve old transcript contract."""
     audio_path = extract_audio_for_transcription(input_path, tmpdir)
     with audio_path.open("rb") as audio_file:
-        result = client.audio.transcriptions.create(
+        result = (api_client or client).audio.transcriptions.create(
             model="whisper-1",
             file=audio_file,
             response_format="verbose_json",
@@ -908,12 +909,91 @@ def _run_visual_analysis_from_path(
     return result
 
 
+
+# UGC_INSTAGRAM_SAME_ASSET_V190
+# The public post identity, decoded file, transcript and optional progressive URL
+# are tied to the same yt-dlp selection. No cookies, proxy or authentication bypass.
+def _ig_post_code(raw):
+    try:
+        u=urlparse(str(raw or ""))
+        if u.scheme!="https" or u.hostname not in {"instagram.com","www.instagram.com","m.instagram.com"} or u.username or u.password or u.port not in (None,443): return ""
+        m=re.fullmatch(r"/(?:p|reel|tv)/([A-Za-z0-9_-]{5,40})/?",u.path)
+        return m.group(1) if m else ""
+    except (ValueError,TypeError): return ""
+
+def _ig_media_info_matches(info, code):
+    return isinstance(info,dict) and bool(code) and not info.get("entries") and (
+        _ig_post_code(info.get("webpage_url")) == code or
+        (str(info.get("extractor_key", "")).lower()=="instagram" and str(info.get("display_id", ""))==code))
+
+def _ig_progressive_url(info):
+    # Never substitute a thumbnail, page URL, separate video stream or manifest.
+    if info.get("requested_formats") or info.get("protocol") not in ("https","http") or info.get("ext")!="mp4": return ""
+    if info.get("vcodec") in (None,"none") or info.get("acodec") in (None,"none"): return ""
+    try:
+        raw=info.get("url") or ""; u=urlparse(raw); host=(u.hostname or "").lower()
+        allowed=any(host==x or host.endswith("."+x) for x in ("cdninstagram.com","fbcdn.net"))
+        if u.scheme=="https" and allowed and not u.username and not u.password and u.port in (None,443) and len(raw)<=8192: return raw
+    except (ValueError,TypeError): pass
+    return ""
+
+def _ig_post_metadata(info):
+    author=""
+    for value in (info.get("uploader_id"),info.get("uploader"),info.get("channel_id")):
+        value=str(value or "").lstrip("@")
+        if re.fullmatch(r"[A-Za-z0-9._]{1,30}",value) and not value.isdigit() and value.lower() not in {"instagram","profile","profil","unknown"}:
+            author=value; break
+    caption=info.get("description")
+    return {"advertiserName":author,"adText":caption.strip()[:8000] if isinstance(caption,str) else ""}
+
+def _ig_download_post(url, tmpdir):
+    code=_ig_post_code(url)
+    if not code: raise HTTPException(status_code=422,detail="Ouvrez une publication Instagram précise, pas le profil.")
+    command=["yt-dlp","--no-playlist","--write-info-json","--max-filesize","100M","--socket-timeout","20","--retries","1","--merge-output-format","mp4","-f",
+        "best[height<=720][ext=mp4][acodec!=none]/best[ext=mp4][acodec!=none]/bestvideo[height<=720]+bestaudio/bestvideo+bestaudio/best[height<=720]/best",
+        "-o",str(Path(tmpdir)/"ig-source.%(ext)s"),"--",url]
+    try:
+        subprocess.run(command,check=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=140)
+    except subprocess.TimeoutExpired: raise HTTPException(status_code=504,detail="Téléchargement Instagram trop long")
+    except subprocess.CalledProcessError: raise HTTPException(status_code=422,detail="Média Instagram inaccessible")
+    files=[p for p in Path(tmpdir).glob("ig-source.*") if p.is_file() and p.suffix.lower() in {".mp4",".webm",".mkv",".mov",".m4v"} and 0<p.stat().st_size<=100*1024*1024]
+    info_files=list(Path(tmpdir).glob("ig-source*.info.json"))
+    if len(files)!=1 or len(info_files)!=1: raise HTTPException(status_code=422,detail="Média unique de la publication non confirmé")
+    try: info=json.loads(info_files[0].read_text())
+    except (ValueError,OSError): raise HTTPException(status_code=422,detail="Identité de la publication non confirmée")
+    if not _ig_media_info_matches(info,code): raise HTTPException(status_code=422,detail="Identité du média Instagram non confirmée")
+    return files[0],info
+
+def _ig_analyze_same_asset(payload, tmpdir):
+    path,info=_ig_download_post(payload.url,tmpdir)
+    transcript=""; segments=[]; audio_status="unavailable"
+    try:
+        probe=subprocess.run(["ffprobe","-v","error","-select_streams","a","-show_entries","stream=index","-of","json",str(path)],check=True,capture_output=True,text=True,timeout=15)
+        has_audio=bool(json.loads(probe.stdout).get("streams"))
+        audio_status="no_audio_track" if not has_audio else "transcription_failed"
+        if has_audio:
+            timed=transcribe_uploaded_media_with_segments(path,tmpdir,client.with_options(timeout=55.0,max_retries=0))
+            transcript=str(timed.get("transcript") or "").strip(); segments=timed.get("transcriptSegments") or []
+            audio_status="transcribed" if transcript else "no_speech_detected"
+    except Exception as exc:
+        # Diagnostic category only; never expose tokens, CDN queries or provider errors.
+        print("UGC_INSTAGRAM_AUDIO_RECOVERY", type(exc).__name__, flush=True)
+    post=_ig_post_metadata(info)
+    context=dict(payload.context or {})
+    if post["adText"]: context["adText"]=post["adText"]
+    if post["advertiserName"]: context["advertiserName"]=post["advertiserName"]
+    result=_run_visual_analysis_from_path(video_path=path,tmpdir=tmpdir,transcript=transcript,language=payload.language,context=context)
+    result.update({"recoveredTranscript":transcript,"recoveredTranscriptSegments":segments,"recoveredAudioStatus":audio_status,"recoveredMediaUrl":_ig_progressive_url(info),"recoveredPost":post})
+    return result
+
 @app.post("/visual-analyze")
 def visual_analyze(payload: VisualAnalysisRequest):
     if not payload.url:
         raise HTTPException(status_code=400, detail="Missing url")
 
     with tempfile.TemporaryDirectory() as tmpdir:
+        if _ig_post_code(payload.url):
+            return _ig_analyze_same_asset(payload, tmpdir)
         video_path = _download_video_for_visuals(payload.url, tmpdir)
         return _run_visual_analysis_from_path(
             video_path=video_path,
