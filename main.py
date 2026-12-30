@@ -395,6 +395,26 @@ def _extract_frame_data_url(video_path: Path, timestamp: float, output_path: Pat
     return f"data:image/jpeg;base64,{encoded}"
 
 
+def _library_thumbnail(sample_path: Path) -> str:
+    """Optional small JPEG from an existing decoded frame; no new model call."""
+    for size, quality in ((352, 7), (256, 11)):
+        try:
+            jpeg = subprocess.run(
+                ["ffmpeg", "-v", "error", "-nostdin", "-i", str(sample_path),
+                 "-vf", f"scale={size}:{size}:force_original_aspect_ratio=decrease:force_divisible_by=2",
+                 "-frames:v", "1", "-c:v", "mjpeg", "-q:v", str(quality),
+                 "-threads", "1", "-f", "image2pipe", "pipe:1"],
+                check=True, capture_output=True, timeout=3,
+            ).stdout
+            if jpeg.startswith(b"\xff\xd8") and jpeg.endswith(b"\xff\xd9"):
+                image = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii")
+                if len(image) <= 48000:
+                    return image
+        except Exception:
+            pass
+    return ""
+
+
 # VIDEO_INTELLIGENCE_V16 — technical signal is NOT a platform performance metric.
 V16_TECHNICAL_LIMIT_SECONDS = 180
 V16_FRAME_WIDTH = 48
@@ -876,6 +896,7 @@ def _run_visual_analysis_from_path(
     timestamps = _detect_scene_timestamps(video_path, duration)
 
     frames = []
+    sample_paths = []
     frame_dir = Path(tmpdir) / "visual-frames"
     frame_dir.mkdir(exist_ok=True)
     for index, timestamp in enumerate(timestamps, start=1):
@@ -883,6 +904,7 @@ def _run_visual_analysis_from_path(
         data_url = _extract_frame_data_url(video_path, timestamp, frame_path)
         if not data_url:
             continue
+        sample_paths.append((timestamp, frame_path))
         frames.append(
             {
                 "timestampSeconds": round(timestamp, 3),
@@ -907,6 +929,10 @@ def _run_visual_analysis_from_path(
     # Independent FFmpeg metadata and 1 Hz variation measurements.
     # Visual semantics still come ONLY from the timestamped AI frame samples.
     result["videoIntelligenceV16"] = _technical_video_intelligence(video_path, duration)
+    # Reuse an actual decoded sample near the opening; never block the report.
+    thumbnail = _library_thumbnail(min(sample_paths, key=lambda sample: abs(sample[0] - 1.0))[1])
+    if thumbnail:
+        result["libraryThumbnail"] = thumbnail
     return result
 
 
