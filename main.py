@@ -20,9 +20,9 @@ import hashlib
 import hmac
 import urllib.request
 from fastapi import Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 
-_UPLOAD_TICKET_ROUTES = {"/upload-transcribe", "/visual-analyze-upload"}
+_UPLOAD_TICKET_ROUTES = {"/upload-transcribe", "/visual-analyze-upload", "/normalize-capture"}
 
 def _consume_upload_ticket(path: str, ticket: str) -> bool:
     url = os.environ.get("UPSTASH_REDIS_REST_URL", "").rstrip("/")
@@ -68,6 +68,7 @@ app.add_middleware(
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-UGC-Duration", "X-UGC-Audio-Peak"],
 )
 
 api_key = os.getenv("OPENAI_API_KEY", "").strip()
@@ -392,6 +393,26 @@ def _extract_frame_data_url(video_path: Path, timestamp: float, output_path: Pat
         return ""
     encoded = base64.b64encode(output_path.read_bytes()).decode("ascii")
     return f"data:image/jpeg;base64,{encoded}"
+
+
+def _library_thumbnail(sample_path: Path) -> str:
+    """Optional small JPEG from an existing decoded frame; no new model call."""
+    for size, quality in ((352, 7), (256, 11)):
+        try:
+            jpeg = subprocess.run(
+                ["ffmpeg", "-v", "error", "-nostdin", "-i", str(sample_path),
+                 "-vf", f"scale={size}:{size}:force_original_aspect_ratio=decrease:force_divisible_by=2",
+                 "-frames:v", "1", "-c:v", "mjpeg", "-q:v", str(quality),
+                 "-threads", "1", "-f", "image2pipe", "pipe:1"],
+                check=True, capture_output=True, timeout=3,
+            ).stdout
+            if jpeg.startswith(b"\xff\xd8") and jpeg.endswith(b"\xff\xd9"):
+                image = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii")
+                if len(image) <= 48000:
+                    return image
+        except Exception:
+            pass
+    return ""
 
 
 # VIDEO_INTELLIGENCE_V16 — technical signal is NOT a platform performance metric.
@@ -875,6 +896,7 @@ def _run_visual_analysis_from_path(
     timestamps = _detect_scene_timestamps(video_path, duration)
 
     frames = []
+    sample_paths = []
     frame_dir = Path(tmpdir) / "visual-frames"
     frame_dir.mkdir(exist_ok=True)
     for index, timestamp in enumerate(timestamps, start=1):
@@ -882,6 +904,7 @@ def _run_visual_analysis_from_path(
         data_url = _extract_frame_data_url(video_path, timestamp, frame_path)
         if not data_url:
             continue
+        sample_paths.append((timestamp, frame_path))
         frames.append(
             {
                 "timestampSeconds": round(timestamp, 3),
@@ -906,6 +929,10 @@ def _run_visual_analysis_from_path(
     # Independent FFmpeg metadata and 1 Hz variation measurements.
     # Visual semantics still come ONLY from the timestamped AI frame samples.
     result["videoIntelligenceV16"] = _technical_video_intelligence(video_path, duration)
+    # Reuse an actual decoded sample near the opening; never block the report.
+    thumbnail = _library_thumbnail(min(sample_paths, key=lambda sample: abs(sample[0] - 1.0))[1])
+    if thumbnail:
+        result["libraryThumbnail"] = thumbnail
     return result
 
 
@@ -1276,3 +1303,92 @@ async def upload_analyze(
             raise
         except Exception as e:
             raise HTTPException(status_code=500, detail=str(e))
+
+
+# UGC_DIRECT_CAPTURE_NORMALIZE — authenticated, bounded raw WebM upload.
+# Same checks as the local capture route; no AI request is performed here.
+_CAPTURE_MAX_BYTES = 90 * 1024 * 1024
+_capture_normalize_lock = asyncio.Lock()
+
+def _normalize_capture_file(input_path: Path, output_path: Path):
+    def run(args, timeout):
+        return subprocess.run(args, check=True, timeout=timeout,
+                              capture_output=True, text=True)
+    ffmpeg = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+              "-protocol_whitelist", "file,pipe", "-f", "matroska", "-i", str(input_path)]
+    run(ffmpeg + ["-map", "0:v:0", "-map", "0:a:0", "-c", "copy",
+                   "-map_metadata", "-1", "-map_chapters", "-1",
+                   "-f", "webm", "-y", str(output_path)], 60)
+    probe = run(["ffprobe", "-v", "error", "-protocol_whitelist", "file,pipe",
+                 "-show_entries", "format=duration:stream=codec_type",
+                 "-of", "json", str(output_path)], 15)
+    data = json.loads(probe.stdout)
+    duration = float(data.get("format", {}).get("duration", 0))
+    tracks = {s.get("codec_type") for s in data.get("streams", [])}
+    if not (0 < duration <= 185) or not {"video", "audio"}.issubset(tracks):
+        raise HTTPException(422, "Durée ou pistes de capture invalides.")
+    audio = run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "info",
+                 "-nostats", "-xerror", "-protocol_whitelist", "file,pipe",
+                 "-f", "matroska", "-i", str(output_path), "-map", "0:a:0",
+                 "-vn", "-sn", "-dn", "-af", "volumedetect", "-f", "null", "-"], 30)
+    peak_match = re.search(r"max_volume:\s*(-?(?:\d+(?:\.\d+)?|inf))\s*dB",
+                           audio.stderr, re.IGNORECASE)
+    if not peak_match:
+        raise HTTPException(422, "Signal audio non vérifiable.")
+    peak = float(peak_match.group(1))
+    if not (-70 < peak <= 0):
+        raise HTTPException(422, "Capture silencieuse ou signal audio invalide. Activez le son et recommencez.")
+    if not 0 < output_path.stat().st_size <= _CAPTURE_MAX_BYTES:
+        raise HTTPException(422, "Fichier normalisé invalide.")
+    return duration, peak
+
+@app.post("/normalize-capture")
+async def normalize_capture(request: Request):
+    # The existing middleware consumes the path-scoped one-time ticket first.
+    if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "video/webm":
+        raise HTTPException(415, "Fichier WebM requis.")
+    declared = request.headers.get("content-length")
+    if declared is not None:
+        try:
+            length = int(declared)
+        except ValueError:
+            raise HTTPException(400, "Taille invalide.")
+        if length <= 0:
+            raise HTTPException(400, "Capture vide.")
+        if length > _CAPTURE_MAX_BYTES:
+            raise HTTPException(413, "Capture trop volumineuse.")
+    if _capture_normalize_lock.locked():
+        raise HTTPException(429, "Une capture est déjà en cours de préparation.")
+    async with _capture_normalize_lock:
+        with tempfile.TemporaryDirectory(prefix="ugc-capture-") as directory:
+            input_path = Path(directory) / "capture.webm"
+            output_path = Path(directory) / "normalized.webm"
+            total = 0
+            try:
+                with input_path.open("wb") as target:
+                    async for chunk in request.stream():
+                        total += len(chunk)
+                        if total > _CAPTURE_MAX_BYTES:
+                            raise HTTPException(413, "Capture trop volumineuse.")
+                        target.write(chunk)
+                if not total:
+                    raise HTTPException(400, "Capture vide.")
+                # Keep the temporary directory alive if the HTTP task is cancelled.
+                task = asyncio.create_task(asyncio.to_thread(
+                    _normalize_capture_file, input_path, output_path))
+                try:
+                    duration, peak = await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    try:
+                        await task
+                    finally:
+                        raise
+                return Response(content=output_path.read_bytes(),
+                    media_type="video/webm",
+                    headers={"X-UGC-Duration": str(duration),
+                             "X-UGC-Audio-Peak": str(peak),
+                             "Cache-Control": "no-store"})
+            except HTTPException:
+                raise
+            except (subprocess.SubprocessError, OSError, ValueError, KeyError):
+                raise HTTPException(422, "Normalisation de la capture impossible. Recommencez.")
